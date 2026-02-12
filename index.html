@@ -1,0 +1,1216 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>CesiumJS Local Loader (LAS → 3D Tiles via external CLI)</title>
+
+    <!-- TailwindCSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- CesiumJS CDN -->
+    <link href="https://unpkg.com/cesium/Build/Cesium/Widgets/widgets.css" rel="stylesheet">
+    <script src="https://unpkg.com/cesium/Build/Cesium/Cesium.js"></script>
+
+    <!-- GeoTIFF reader -->
+    <script src="https://unpkg.com/geotiff/dist-browser/geotiff.min.js"></script>
+    <!-- proj4 for reprojection (EPSG:3857, UTM, etc.) -->
+    <script src="https://cdn.jsdelivr.net/npm/proj4@2.11.0/dist/proj4.js"></script>
+
+    <style>
+        html,
+        body {
+            height: 100%;
+        }
+
+        body {
+            margin: 0;
+            overflow: hidden;
+        }
+
+        /* Layer list custom scrollbar */
+        .thin-scrollbar::-webkit-scrollbar {
+            width: 8px;
+            height: 8px;
+        }
+
+        .thin-scrollbar::-webkit-scrollbar-thumb {
+            background-color: rgba(100, 116, 139, .6);
+            border-radius: 6px;
+        }
+
+        .thin-scrollbar::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        /* Cesium container full bleed except sidebar */
+        #cesiumContainer {
+            position: absolute;
+            left: 320px;
+            right: 0;
+            top: 0;
+            bottom: 0;
+        }
+
+        /* Sidebar */
+        #sidebar {
+            position: absolute;
+            left: 0;
+            top: 0;
+            bottom: 0;
+            width: 320px;
+        }
+
+        /* Loader overlay */
+        #loaderOverlay {
+            position: absolute;
+            inset: 0;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            backdrop-filter: blur(2px);
+        }
+
+        /* Modal */
+        .modal-backdrop {
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, 0.5);
+            display: none;
+            align-items: center;
+            justify-content: center;
+        }
+    </style>
+</head>
+
+<body class="bg-slate-900 text-slate-100">
+    <!-- Sidebar -->
+    <aside id="sidebar" class="bg-slate-800/70 backdrop-blur border-r border-slate-700 p-4 space-y-4 overflow-hidden">
+        <div class="flex items-center justify-between">
+            <h1 class="text-lg font-semibold">Cesium Loader</h1>
+            <button id="btnResetView" class="px-2 py-1 text-xs rounded bg-slate-700 hover:bg-slate-600">Reset
+                View</button>
+        </div>
+
+        <div class="space-y-2">
+            <div class="grid grid-cols-2 gap-2">
+                <button id="btnAddTiles" class="px-3 py-2 rounded bg-emerald-600 hover:bg-emerald-500">Add 3D Tiles
+                    (Folder)</button>
+                <button id="btnAddLAS" class="px-3 py-2 rounded bg-amber-600 hover:bg-amber-500">LAS to 3D
+                    format</button>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2">
+                <button id="btnAddGeoTIFF" class="col-span-2 px-3 py-2 rounded bg-purple-600 hover:bg-purple-500">Add
+                    GeoTIFF (DEM)</button>
+            </div>
+
+            <div id="demPalettePanel" class="space-y-2 border border-slate-700 rounded p-2 mt-2" style="display:none">
+                <div class="text-xs text-slate-300">DEM Colormap</div>
+                <select id="demPalette" class="w-full text-xs bg-slate-900 border border-slate-700 rounded px-2 py-1">
+                    <option value="terrain" selected>Terrain</option>
+                    <option value="viridis">Viridis</option>
+                    <option value="gray">Grayscale</option>
+                    <option value="rainbow">Rainbow</option>
+                </select>
+                <div class="grid grid-cols-2 gap-2">
+                    <input id="demMin" type="number" step="any" placeholder="Min (auto)"
+                        class="text-xs bg-slate-900 border border-slate-700 rounded px-2 py-1" />
+                    <input id="demMax" type="number" step="any" placeholder="Max (auto)"
+                        class="text-xs bg-slate-900 border border-slate-700 rounded px-2 py-1" />
+                </div>
+                <button id="btnApplyDemPalette"
+                    class="w-full px-3 py-2 rounded bg-slate-700 hover:bg-slate-600 text-xs">Apply to Selected
+                    DEM</button>
+            </div>
+
+            <div id="pcPanel" class="space-y-2 border border-slate-700 rounded p-2 mt-2" style="display:none">
+                <div class="text-xs text-slate-300">Point Cloud</div>
+                <label class="flex items-center justify-between gap-2 text-xs">
+                    <span>Point Size</span>
+                    <input id="pcPointSize" type="range" min="1" max="15" value="4" class="w-40">
+                    <span id="pcPointSizeVal" class="w-6 text-right">4</span>
+                </label>
+                <label class="flex items-center gap-2 text-xs">
+                    <input id="pcAttenuation" type="checkbox">
+                    <span>Enable attenuation (size decreases with distance)</span>
+                </label>
+                <!-- Palette removed per user request; RGB only -->
+                <button id="pcApply" class="w-full px-3 py-2 rounded bg-slate-700 hover:bg-slate-600 text-xs">Apply to
+                    Selected 3D Tiles</button>
+            </div>
+
+            <div class="grid grid-cols-1 gap-2">
+                <button id="btnRemove" class="px-3 py-2 rounded bg-rose-600 hover:bg-rose-500">Remove Selected</button>
+            </div>
+        </div>
+
+
+
+        <div class="flex-1 overflow-hidden">
+            <h2 class="text-sm font-medium mb-2">Layers</h2>
+            <div id="layerList"
+                class="thin-scrollbar overflow-auto h-full bg-slate-900/30 rounded border border-slate-700"></div>
+        </div>
+
+        <div class="pt-2">
+            <h2 class="text-sm font-medium mb-2">Log</h2>
+            <div id="logConsole"
+                class="thin-scrollbar overflow-auto h-32 bg-slate-900/50 rounded border border-slate-700 text-xs p-2">
+            </div>
+        </div>
+
+        <!-- Hidden inputs -->
+        <input id="inputTilesFolder" type="file" webkitdirectory directory multiple class="hidden" />
+        <input id="inputGeoTIFF" type="file" accept=".tif,.tiff,image/tiff" class="hidden" />
+    </aside>
+
+    <!-- Cesium Container -->
+    <div id="cesiumContainer"></div>
+
+    <!-- Loader Overlay -->
+    <div id="loaderOverlay" class="z-20 bg-slate-900/60">
+        <div class="bg-slate-800 border border-slate-700 rounded p-4 w-80 text-center space-y-3">
+            <div class="animate-spin inline-block h-8 w-8 border-4 border-slate-600 border-t-emerald-500 rounded-full">
+            </div>
+            <div id="loaderText" class="text-sm text-slate-200">Loading…</div>
+            <div class="w-full bg-slate-700 rounded h-2 overflow-hidden">
+                <div id="loaderBar" class="bg-emerald-500 h-2 w-0"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- LAS Guide Modal -->
+    <div id="lasModal" class="modal-backdrop z-30">
+        <div class="bg-slate-800 border border-slate-700 rounded p-6 w-[680px] max-w-[95vw] max-h-[85vh] overflow-auto">
+            <div class="flex items-start justify-between mb-3">
+                <h3 class="text-lg font-semibold">Load LAS via external conversion</h3>
+                <button id="closeLasModal"
+                    class="px-2 py-1 text-xs bg-slate-700 hover:bg-slate-600 rounded">Close</button>
+            </div>
+            <div class="space-y-3 text-sm">
+                <p>Convert your LAS to 3D Tiles using external tools, then pick the produced tiles folder below.</p>
+                <div class="flex gap-2 flex-wrap">
+                    <button id="btnPickTilesInModal" class="px-3 py-2 rounded bg-emerald-600 hover:bg-emerald-500">Pick
+                        3D Tiles Folder</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // ------------------------------
+        // Utilities
+        // ------------------------------
+        const logConsoleEl = document.getElementById('logConsole');
+        function logLine(msg) {
+            const time = new Date().toLocaleTimeString();
+            const line = document.createElement('div');
+            line.textContent = '[' + time + '] ' + msg;
+            logConsoleEl.appendChild(line);
+            logConsoleEl.scrollTop = logConsoleEl.scrollHeight;
+        }
+
+        const loaderOverlay = document.getElementById('loaderOverlay');
+        const loaderText = document.getElementById('loaderText');
+        const loaderBar = document.getElementById('loaderBar');
+        function showLoader(message, progress) {
+            loaderText.textContent = message || 'Loading…';
+            loaderBar.style.width = (progress || 0) + '%';
+            loaderOverlay.style.display = 'flex';
+        }
+        function setLoaderProgress(progress, message) {
+            if (message) loaderText.textContent = message;
+            loaderBar.style.width = (progress || 0) + '%';
+        }
+        function hideLoader() {
+            loaderOverlay.style.display = 'none';
+            loaderBar.style.width = '0%';
+        }
+
+        // ------------------------------
+        // Cesium Viewer Init
+        // ------------------------------
+        let viewer = null;
+        function initViewer() {
+            // Provide token if you use Cesium ion assets
+            // Cesium.Ion.defaultAccessToken = '';
+
+            viewer = new Cesium.Viewer('cesiumContainer', {
+                animation: false,
+                timeline: false,
+                baseLayerPicker: true,
+                geocoder: false,
+                homeButton: false,
+                sceneModePicker: false,
+                navigationHelpButton: false,
+                fullscreenButton: false,
+                terrain: undefined
+            });
+
+            const scene = viewer.scene;
+            scene.requestRenderMode = true;
+            scene.maximumRenderTimeChange = 1.0; // seconds; render occasionally when idle
+            scene.globe.depthTestAgainstTerrain = false;
+            viewer.targetFrameRate = 60;
+
+            // Clean background for a modern look
+            scene.skyAtmosphere.show = true;
+            scene.skyBox.show = true;
+            scene.fog.enabled = true;
+
+            // Render once after init
+            viewer.scene.requestRender();
+        }
+
+        // ------------------------------
+        // Layer Model & UI
+        // ------------------------------
+        const layers = [];
+        let selectedLayerId = null;
+        let autoId = 1;
+        function flyToLayer(layer) {
+            try {
+                if (!viewer || !layer) return;
+                if (layer.type === '3dtiles' || layer.type === 'geojson') {
+                    return viewer.flyTo(layer.ref, { duration: 1.0 }).then(() => viewer.scene.requestRender());
+                }
+                if (layer.type === 'dem') {
+                    if (layer.zoomTarget) {
+                        return viewer.camera.flyToBoundingSphere(layer.zoomTarget, { duration: 1.0 }).then(() => viewer.scene.requestRender());
+                    }
+                    // fallback
+                    return viewer.scene.requestRender();
+                }
+            } catch (e) { console.warn(e); }
+        }
+        function addLayer(layer) {
+            layers.push(layer);
+            selectedLayerId = layer.id;
+            renderLayerList();
+            // ensure visible and force a render before fly-to
+            try { if (layer.ref && layer.ref.show === false) layer.ref.show = true; } catch { }
+            try { viewer.scene.requestRender(); } catch { }
+            flyToLayer(layer);
+            // toggle DEM palette panel visibility
+            try {
+                const panel = document.getElementById('demPalettePanel');
+                const anyDem = layers.some(l => l.type === 'dem');
+                panel.style.display = anyDem ? 'block' : 'none';
+            } catch { }
+            // toggle Point Cloud panel visibility (if any 3D Tiles present)
+            try {
+                const pcPanel = document.getElementById('pcPanel');
+                const anyTiles = layers.some(l => l.type === '3dtiles');
+                pcPanel.style.display = anyTiles ? 'block' : 'none';
+            } catch { }
+        }
+        function removeSelectedLayer() {
+            if (!selectedLayerId) return;
+            const idx = layers.findIndex(l => l.id === selectedLayerId);
+            if (idx === -1) return;
+            const layer = layers[idx];
+            try { layer.dispose && layer.dispose(); } catch (e) { console.warn(e); }
+            layers.splice(idx, 1);
+            selectedLayerId = layers[idx]?.id || layers[idx - 1]?.id || null;
+            renderLayerList();
+            viewer.scene.requestRender();
+            // hide panel if no DEM remains
+            try {
+                const panel = document.getElementById('demPalettePanel');
+                const anyDem = layers.some(l => l.type === 'dem');
+                panel.style.display = anyDem ? 'block' : 'none';
+            } catch { }
+            // hide point cloud panel if no 3D Tiles remains
+            try {
+                const pcPanel = document.getElementById('pcPanel');
+                const anyTiles = layers.some(l => l.type === '3dtiles');
+                pcPanel.style.display = anyTiles ? 'block' : 'none';
+            } catch { }
+        }
+        function toggleVisibility(id) {
+            const layer = layers.find(l => l.id === id);
+            if (!layer) return;
+            layer.visible = !layer.visible;
+            if (layer.type === '3dtiles') {
+                layer.ref.show = layer.visible;
+            } else if (layer.type === 'geojson') {
+                layer.ref.show = layer.visible;
+            } else if (layer.type === 'dem') {
+                layer.ref.show = layer.visible;
+            }
+            renderLayerList();
+            viewer.scene.requestRender();
+        }
+        function zoomToLayer() {
+            const layer = layers.find(l => l.id === selectedLayerId);
+            if (!layer) return;
+            flyToLayer(layer);
+        }
+        function renderLayerList() {
+            const list = document.getElementById('layerList');
+            list.innerHTML = '';
+            for (const layer of layers) {
+                const row = document.createElement('div');
+                row.className = 'flex items-center justify-between px-3 py-2 border-b border-slate-700/60 cursor-pointer hover:bg-slate-800/40' + (selectedLayerId === layer.id ? ' bg-slate-800/60' : '');
+                row.onclick = () => { selectedLayerId = layer.id; renderLayerList(); };
+
+                const left = document.createElement('div');
+                left.className = 'flex items-center gap-2';
+                const eye = document.createElement('button');
+                eye.className = 'text-xs px-2 py-1 rounded ' + (layer.visible ? 'bg-slate-700' : 'bg-slate-900 border border-slate-700');
+                eye.textContent = layer.visible ? '👁' : '🚫';
+                eye.onclick = (e) => { e.stopPropagation(); toggleVisibility(layer.id); };
+                const name = document.createElement('div');
+                name.className = 'text-sm';
+                name.textContent = layer.name + ' [' + layer.type + ']';
+                left.appendChild(eye); left.appendChild(name);
+
+                const right = document.createElement('div');
+                right.className = 'flex items-center gap-2';
+                const zoomBtn = document.createElement('button');
+                zoomBtn.className = 'text-[10px] px-2 py-1 rounded bg-slate-700 hover:bg-slate-600';
+                zoomBtn.textContent = 'Zoom';
+                zoomBtn.onclick = (e) => {
+                    e.stopPropagation();
+                    flyToLayer(layer);
+                };
+                const status = document.createElement('div');
+                status.className = 'text-[10px] text-slate-400';
+                status.textContent = layer.status || '';
+                right.appendChild(zoomBtn);
+                right.appendChild(status);
+
+                row.appendChild(left); row.appendChild(right);
+                list.appendChild(row);
+            }
+        }
+
+        // ------------------------------
+        // Point Cloud style helpers
+        // ------------------------------
+        function buildPointCloudStyle(palette, pointSize, tileset) {
+            const size = Math.max(1.0, Math.min(30.0, Number(pointSize) || 4));
+            return new Cesium.Cesium3DTileStyle({ pointSize: size });
+        }
+
+        // buildPointCloudCustomShader removed (RGB only)
+
+        function applyPointCloudControlsToLayer(layer) {
+            if (!layer || layer.type !== '3dtiles' || !layer.ref) return;
+            const tileset = layer.ref;
+            try {
+                const size = Number(document.getElementById('pcPointSize').value) || 4;
+                const palette = 'rgb';
+                const attenuation = !!document.getElementById('pcAttenuation').checked;
+
+                if (tileset.pointCloudShading) {
+                    tileset.pointCloudShading.attenuation = attenuation;
+                    tileset.pointCloudShading.maximumAttenuation = size;
+                }
+                // Keep source RGB, only adjust point size
+                tileset.colorBlendMode = Cesium.Cesium3DTileColorBlendMode.HIGHLIGHT;
+                tileset.style = buildPointCloudStyle(palette, size, tileset);
+                tileset.customShader = null;
+                viewer.scene.requestRender();
+            } catch (e) { console.warn(e); }
+        }
+
+        // ------------------------------
+        // DEM palette helpers
+        // ------------------------------
+        function getPaletteFn(name) {
+            if (name === 'gray') return (t) => { const v = Math.round(t * 255); return [v, v, v]; };
+            if (name === 'viridis') return (t) => {
+                // simple approx
+                const r = Math.round(255 * Math.min(1, Math.max(0, -0.5 + 2.0 * t)));
+                const g = Math.round(255 * Math.min(1, Math.max(0, 0.2 + 1.5 * t)));
+                const b = Math.round(255 * Math.min(1, Math.max(0, 1.0 - 0.8 * t)));
+                return [r, g, b];
+            };
+            if (name === 'rainbow') return (t) => {
+                const i = Math.floor(t * 5);
+                const f = (t * 5) - i;
+                const colors = [
+                    [0, 0, 255],    // blue
+                    [0, 255, 255],  // cyan
+                    [0, 255, 0],    // green
+                    [255, 255, 0],  // yellow
+                    [255, 0, 0],    // red
+                    [255, 255, 255] // white
+                ];
+                const c0 = colors[i] || colors[0];
+                const c1 = colors[i + 1] || colors[colors.length - 1];
+                const r = Math.round(c0[0] + (c1[0] - c0[0]) * f);
+                const g = Math.round(c0[1] + (c1[1] - c0[1]) * f);
+                const b = Math.round(c0[2] + (c1[2] - c0[2]) * f);
+                return [r, g, b];
+            };
+            // terrain default
+            return (t) => {
+                if (t < 0.25) return [0, Math.round(255 * (t / 0.25)), 255];
+                if (t < 0.5) return [0, 255, Math.round(255 * (1 - (t - 0.25) / 0.25))];
+                if (t < 0.75) return [Math.round(255 * (t - 0.5) / 0.25), 255, 0];
+                return [255, 255, Math.round(255 * (t - 0.75) / 0.25)];
+            };
+        }
+
+        async function applyPaletteToSelectedDem() {
+            const layer = layers.find(l => l.id === selectedLayerId);
+            if (!layer || layer.type !== 'dem') return;
+
+            const paletteName = document.getElementById('demPalette').value;
+            const minStr = document.getElementById('demMin').value;
+            const maxStr = document.getElementById('demMax').value;
+            const meta = layer.meta;
+            if (!meta || !meta.heights) return;
+            const heights = meta.heights;
+            const nx = meta.nx, ny = meta.ny;
+            const minH = (minStr !== '') ? Number(minStr) : meta.minH;
+            const maxH = (maxStr !== '') ? Number(maxStr) : meta.maxH;
+            const range = Math.max(1e-9, maxH - minH);
+            const pal = getPaletteFn(paletteName);
+
+            const colors = new Uint8Array(nx * ny * 4);
+            let ci = 0;
+            for (let k = 0; k < heights.length; k++) {
+                const h = heights[k];
+                const t = Math.max(0, Math.min(1, (h - minH) / range));
+                const rgb = pal(t);
+                colors[ci++] = rgb[0];
+                colors[ci++] = rgb[1];
+                colors[ci++] = rgb[2];
+                colors[ci++] = 255;
+            }
+
+            // Rebuild primitive with new colors (reuse positions & st)
+            try { viewer.scene.primitives.remove(layer.ref); } catch { }
+            const oldGeom = layer.geometry; // saved geometry data
+            const geometry = new Cesium.Geometry({
+                attributes: {
+                    position: oldGeom.attributes.position,
+                    st: oldGeom.attributes.st,
+                    color: new Cesium.GeometryAttribute({
+                        componentDatatype: Cesium.ComponentDatatype.UNSIGNED_BYTE,
+                        componentsPerAttribute: 4,
+                        normalize: true,
+                        values: colors
+                    })
+                },
+                indices: oldGeom.indices,
+                primitiveType: Cesium.PrimitiveType.TRIANGLES,
+                boundingSphere: oldGeom.boundingSphere
+            });
+            const instance = new Cesium.GeometryInstance({ geometry });
+            const primitive = new Cesium.Primitive({
+                geometryInstances: instance,
+                appearance: new Cesium.PerInstanceColorAppearance({ flat: true, translucent: false }),
+                asynchronous: false,
+                compressVertices: false,
+                show: true
+            });
+            const added = viewer.scene.primitives.add(primitive);
+            layer.ref = added;
+            layer.zoomTarget = geometry.boundingSphere;
+            viewer.scene.requestRender();
+        }
+
+        // ------------------------------
+        // File helpers
+        // ------------------------------
+        function buildFileIndex(fileList) {
+            const index = new Map();
+            for (const f of fileList) {
+                // Normalize to forward slashes and lowercase for lookup
+                const key = (f.webkitRelativePath || f.name).replace(/\\/g, '/');
+                index.set(key.toLowerCase(), f);
+            }
+            return index;
+        }
+
+        // ------------------------------
+        // Tileset helpers (compute z range for coloring)
+        // ------------------------------
+        function computeTilesetZRange(tileset) {
+            let minZ = Number.POSITIVE_INFINITY;
+            let maxZ = Number.NEGATIVE_INFINITY;
+            try {
+                const bs = tileset.boundingSphere;
+                if (bs && isFinite(bs.center.z) && isFinite(bs.radius)) {
+                    minZ = Math.min(minZ, bs.center.z - bs.radius);
+                    maxZ = Math.max(maxZ, bs.center.z + bs.radius);
+                }
+            } catch { }
+            // Fallback if invalid
+            if (!isFinite(minZ) || !isFinite(maxZ) || minZ >= maxZ) {
+                minZ = -1000.0; maxZ = 1000.0;
+            }
+            return { min: minZ, max: maxZ };
+        }
+        function findTilesetJsonPath(fileIndex) {
+            // choose tileset.json with shortest path (closest to root)
+            let best = null; let bestLen = 1e9;
+            for (const key of fileIndex.keys()) {
+                if (key.endsWith('/tileset.json') || key === 'tileset.json') {
+                    const len = key.split('/').length;
+                    if (len < bestLen) { best = key; bestLen = len; }
+                }
+            }
+            return best;
+        }
+        function dirname(path) {
+            const i = path.lastIndexOf('/');
+            return i === -1 ? '' : path.slice(0, i);
+        }
+
+        // ------------------------------
+        // 3D Tiles folder loader (Blob URL rewrite)
+        // ------------------------------
+        async function load3DTilesFromFolder(files) {
+            showLoader('Preparing 3D Tiles…', 5);
+            const fileIndex = buildFileIndex(files);
+            const tilesetPath = findTilesetJsonPath(fileIndex);
+            if (!tilesetPath) {
+                hideLoader();
+                alert('Could not find tileset.json in the selected folder.');
+                return null;
+            }
+            const baseDir = dirname(tilesetPath);
+            const createdBlobUrls = new Map(); // relPath -> blobUrl
+            function toBlobUrl(relPath) {
+                const relNorm = relPath.replace(/\\/g, '/');
+                const absKey = (baseDir ? (baseDir + '/' + relNorm) : relNorm).toLowerCase();
+                if (createdBlobUrls.has(absKey)) return createdBlobUrls.get(absKey);
+                const file = fileIndex.get(absKey);
+                if (!file) return null;
+                const url = URL.createObjectURL(file);
+                createdBlobUrls.set(absKey, url);
+                return url;
+            }
+            function revokeAllBlobUrls() {
+                for (const url of createdBlobUrls.values()) URL.revokeObjectURL(url);
+                createdBlobUrls.clear();
+                processedJsonFiles.clear();
+            }
+
+            // Read and recursively rewrite tileset JSON(s)
+            async function readText(file) { return await file.text(); }
+
+            // Track processed JSON files to prevent infinite loops
+            const processedJsonFiles = new Set();
+
+            async function rewriteTilesetJson(absJsonKey) {
+                // Prevent infinite loops by checking if already processed
+                if (processedJsonFiles.has(absJsonKey)) {
+                    return createdBlobUrls.get(absJsonKey);
+                }
+
+                const file = fileIndex.get(absJsonKey);
+                if (!file) throw new Error('Missing file: ' + absJsonKey);
+
+                // Mark as being processed
+                processedJsonFiles.add(absJsonKey);
+
+                const text = await readText(file);
+                const json = JSON.parse(text);
+
+                // Helper to resolve relative to this json's directory
+                const thisBaseDir = dirname(absJsonKey);
+                function resolveRel(rel) {
+                    const relNorm = rel.replace(/\\/g, '/');
+                    let joined;
+
+                    if (relNorm.startsWith('/') || relNorm.match(/^[a-zA-Z]:/)) {
+                        // Absolute path
+                        joined = relNorm;
+                    } else if (thisBaseDir) {
+                        // Relative to current directory
+                        joined = (thisBaseDir + '/' + relNorm);
+                    } else {
+                        // No base directory
+                        joined = relNorm;
+                    }
+
+                    return joined.replace(/\/\/+/, '/').toLowerCase();
+                }
+
+                async function processContent(obj) {
+                    if (!obj) return;
+                    // 3D Tiles Next may include contents[]; legacy has content
+                    if (Array.isArray(obj.contents)) {
+                        for (const c of obj.contents) await processContent(c);
+                    }
+                    if (obj.uri) {
+                        const uri = obj.uri;
+                        if (uri.toLowerCase().endsWith('.json')) {
+                            const childKey = resolveRel(uri);
+                            // Check if child file exists before processing
+                            if (fileIndex.has(childKey)) {
+                                const childBlobUrl = await rewriteTilesetJson(childKey);
+                                obj.uri = childBlobUrl;
+                            } else {
+                                console.warn('Referenced JSON file not found:', childKey);
+                                // Try alternative paths
+                                const altPaths = [
+                                    uri, // original path
+                                    uri.replace(/^\.\//, ''), // remove ./
+                                    uri.replace(/^3dtiles_output\//, ''), // remove 3dtiles_output/
+                                    uri.replace(/^\.\//, '').replace(/^3dtiles_output\//, '') // both
+                                ];
+
+                                let found = false;
+                                for (const altPath of altPaths) {
+                                    const altKey = resolveRel(altPath);
+                                    if (fileIndex.has(altKey)) {
+                                        console.log('Found alternative path:', altPath, '->', altKey);
+                                        const childBlobUrl = await rewriteTilesetJson(altKey);
+                                        obj.uri = childBlobUrl;
+                                        found = true;
+                                        break;
+                                    }
+                                }
+
+                                if (!found) {
+                                    console.warn('Could not find referenced file:', uri, 'tried paths:', altPaths);
+                                    console.log('Removing reference to prevent loading errors');
+                                    // Remove the reference to prevent loading errors
+                                    delete obj.uri;
+                                }
+                            }
+                        } else {
+                            const blobUrl = toBlobUrl(uri);
+                            if (blobUrl) obj.uri = blobUrl;
+                        }
+                    }
+                    if (obj.url) { // some specs used 'url'
+                        const u = obj.url;
+                        if (u.toLowerCase().endsWith('.json')) {
+                            const childKey = resolveRel(u);
+                            // Check if child file exists before processing
+                            if (fileIndex.has(childKey)) {
+                                const childBlobUrl = await rewriteTilesetJson(childKey);
+                                obj.url = childBlobUrl;
+                            } else {
+                                console.warn('Referenced JSON file not found:', childKey);
+                                // Try alternative paths
+                                const altPaths = [
+                                    u, // original path
+                                    u.replace(/^\.\//, ''), // remove ./
+                                    u.replace(/^3dtiles_output\//, ''), // remove 3dtiles_output/
+                                    u.replace(/^\.\//, '').replace(/^3dtiles_output\//, '') // both
+                                ];
+
+                                let found = false;
+                                for (const altPath of altPaths) {
+                                    const altKey = resolveRel(altPath);
+                                    if (fileIndex.has(altKey)) {
+                                        console.log('Found alternative path:', altPath, '->', altKey);
+                                        const childBlobUrl = await rewriteTilesetJson(altKey);
+                                        obj.url = childBlobUrl;
+                                        found = true;
+                                        break;
+                                    }
+                                }
+
+                                if (!found) {
+                                    console.warn('Could not find referenced file:', u, 'tried paths:', altPaths);
+                                    console.log('Removing reference to prevent loading errors');
+                                    // Remove the reference to prevent loading errors
+                                    delete obj.url;
+                                }
+                            }
+                        } else {
+                            const blobUrl = toBlobUrl(u);
+                            if (blobUrl) obj.url = blobUrl;
+                        }
+                    }
+                }
+
+                async function walk(node) {
+                    if (!node) return;
+                    if (node.content) await processContent(node.content);
+                    if (Array.isArray(node.contents)) {
+                        for (const c of node.contents) await processContent(c);
+                    }
+                    if (Array.isArray(node.children)) {
+                        for (const child of node.children) await walk(child);
+                    }
+                }
+
+                await walk(json.root);
+
+                // Blob the rewritten JSON and track the blob URL so it can be revoked later
+                const blob = new Blob([JSON.stringify(json)], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                // store using the absolute json key so revokeAllBlobUrls can remove it
+                try { createdBlobUrls.set(absJsonKey, url); } catch (e) { /* fallback: ignore */ }
+                return url;
+            }
+
+            try {
+                setLoaderProgress(20, 'Rewriting tileset…');
+
+                // Log available files for debugging
+                console.log('Available files in tileset:');
+                for (const [key, file] of fileIndex.entries()) {
+                    console.log('  -', key, '->', file.name);
+                }
+
+                // Add timeout to prevent infinite hanging
+                const rewritePromise = rewriteTilesetJson(tilesetPath.toLowerCase());
+                const timeoutPromise = new Promise((_, reject) =>
+                    setTimeout(() => reject(new Error('Tileset rewriting timeout after 30 seconds')), 30000)
+                );
+
+                const rootUrl = await Promise.race([rewritePromise, timeoutPromise]);
+                setLoaderProgress(40, 'Loading into Cesium…');
+
+                // Try to detect coordinate system from tileset
+                let coordinateSystem = null;
+                try {
+                    const tilesetResponse = await fetch(rootUrl);
+                    const tilesetData = await tilesetResponse.json();
+
+                    // Check for coordinate system in asset or root
+                    if (tilesetData.asset && tilesetData.asset.gltfUpAxis) {
+                        coordinateSystem = tilesetData.asset.gltfUpAxis;
+                    }
+
+                    // Log coordinate system info
+                    if (coordinateSystem) {
+                        logLine('Detected coordinate system: ' + coordinateSystem);
+                    } else {
+                        logLine('No coordinate system detected, using default');
+                    }
+                } catch (e) {
+                    console.warn('Could not read tileset metadata:', e);
+                }
+
+                const tileset = await Cesium.Cesium3DTileset.fromUrl(rootUrl, {
+                    // Force coordinate system handling
+                    maximumScreenSpaceError: 16,
+                    maximumMemoryUsage: 512,
+                    // Add coordinate system options if needed
+                    ...(coordinateSystem && {
+                        // Custom options for coordinate system
+                    })
+                });
+
+                // Set coordinate system if detected
+                if (coordinateSystem) {
+                    logLine('Applied coordinate system: ' + coordinateSystem);
+                }
+
+                // removed MSSE UI
+                viewer.scene.primitives.add(tileset);
+
+                const layer = {
+                    id: 'L' + (autoId++),
+                    name: '3D Tiles (' + (tilesetPath.split('/').slice(-2).join('/')) + ')',
+                    type: '3dtiles',
+                    visible: true,
+                    ref: tileset,
+                    dispose: () => {
+                        try { viewer.scene.primitives.remove(tileset); } catch { }
+                        revokeAllBlobUrls();
+                        try { URL.revokeObjectURL(rootUrl); } catch { }
+                    }
+                };
+                addLayer(layer);
+
+                // After ready, compute and cache z-range across tiles for coloring
+                try {
+                    tileset.readyPromise.then(() => {
+                        const range = computeTilesetZRange(tileset);
+                        tileset._pcZMin = range.min;
+                        tileset._pcZMax = range.max;
+                        console.log('Computed point cloud Z range:', range);
+                    }).catch(() => { });
+                } catch { }
+                hideLoader();
+                logLine('Loaded 3D Tiles from folder.');
+                return layer;
+            } catch (err) {
+                console.error(err);
+                hideLoader();
+                alert('Failed to load 3D Tiles: ' + err.message);
+                return null;
+            }
+        }
+
+        // ------------------------------
+        // GeoJSON loader
+        // ------------------------------
+        // GeoJSON loader temporarily removed
+
+        // ------------------------------
+        // GeoTIFF (DEM) loader
+        // ------------------------------
+        async function loadGeoTIFFDEM(file) {
+            showLoader('Reading GeoTIFF…', 10);
+            try {
+                // Ensure GeoTIFF global is available (fallback dynamic loader)
+                async function ensureGeoTIFF() {
+                    if (window.GeoTIFF) return;
+                    await new Promise((resolve, reject) => {
+                        const s = document.createElement('script');
+                        s.src = 'https://cdn.jsdelivr.net/npm/geotiff/dist-browser/geotiff.min.js';
+                        s.onload = () => resolve();
+                        s.onerror = () => reject(new Error('Failed to load geotiff library'));
+                        document.head.appendChild(s);
+                    });
+                }
+                async function ensureProj4() {
+                    if (window.proj4) return;
+                    await new Promise((resolve, reject) => {
+                        const s = document.createElement('script');
+                        s.src = 'https://cdn.jsdelivr.net/npm/proj4@2.11.0/dist/proj4.js';
+                        s.onload = () => resolve();
+                        s.onerror = () => reject(new Error('Failed to load proj4 library'));
+                        document.head.appendChild(s);
+                    });
+                }
+                await ensureGeoTIFF();
+
+                // Read GeoTIFF via geotiff.js
+                const tiff = await GeoTIFF.fromBlob(file);
+                const image = await tiff.getImage();
+                const width = image.getWidth();
+                const height = image.getHeight();
+                const samplesPerPixel = image.getSamplesPerPixel();
+
+                // Read data (interleaved for easy sampling)
+                const rasters = await image.readRasters({ interleave: true });
+
+                // Georeference
+                const origin = image.getOrigin(); // [x0, y0]
+                const resolution = image.getResolution(); // [dx, dy] (may be undefined)
+                const bbox = image.getBoundingBox(); // [minX, minY, maxX, maxY]
+                const geoKeys = image.getGeoKeys();
+
+                // Determine CRS and prepare reprojection if needed
+                const projectedCode = geoKeys.ProjectedCSTypeGeoKey; // e.g., 3857, 32633, 32735
+                const geographic = (projectedCode === undefined);
+                let toWgs84 = null; // function(x,y)->[lon,lat]
+                if (!geographic) {
+                    await ensureProj4();
+                    function getProj4DefForEPSG(code) {
+                        if (code === 3857) return '+proj=merc +lon_0=0 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs +type=crs';
+                        // UTM North 32601..32660, South 32701..32760
+                        if ((code >= 32601 && code <= 32660) || (code >= 32701 && code <= 32760)) {
+                            const south = (code >= 32701);
+                            const zone = south ? (code - 32700) : (code - 32600);
+                            return `+proj=utm +zone=${zone} ${south ? '+south ' : ''}+datum=WGS84 +units=m +no_defs +type=crs`;
+                        }
+                        return null;
+                    }
+                    const def = getProj4DefForEPSG(projectedCode);
+                    if (!def) {
+                        hideLoader();
+                        alert('Unsupported projected CRS: EPSG:' + projectedCode + '. Currently supports EPSG:3857 and UTM (326xx/327xx).');
+                        return null;
+                    }
+                    const src = proj4(def);
+                    const dst = proj4('WGS84');
+                    toWgs84 = (x, y) => {
+                        const r = proj4(src, dst, [x, y]);
+                        return [r[0], r[1]];
+                    };
+                }
+
+                // Determine base grid in source CRS (lon/lat for geographic; x/y meters for projected)
+                let minX, minY, maxX, maxY;
+                if (bbox && bbox.length === 4) {
+                    minX = bbox[0];
+                    minY = bbox[1];
+                    maxX = bbox[2];
+                    maxY = bbox[3];
+                } else if (origin && resolution) {
+                    minX = origin[0];
+                    maxY = origin[1];
+                    maxX = minX + resolution[0] * width;
+                    minY = maxY + (resolution[1] * height);
+                } else {
+                    hideLoader();
+                    alert('GeoTIFF missing georeference (bbox/origin/resolution).');
+                    return null;
+                }
+
+                // Downsample to manageable grid
+                const targetMax = 128; // max grid size per side
+                const stepX = Math.max(1, Math.floor(width / targetMax));
+                const stepY = Math.max(1, Math.floor(height / targetMax));
+                const nx = Math.ceil(width / stepX);
+                const ny = Math.ceil(height / stepY);
+
+                // Precompute lon/lat increments
+                const dX = (maxX - minX) / (width - 1);
+                const dY = (maxY - minY) / (height - 1);
+
+                // Build positions and indices (+optional texture coords)
+                const positions = new Float64Array(nx * ny * 3);
+                const st = new Float32Array(nx * ny * 2);
+                const heights = new Float32Array(nx * ny);
+                let p = 0;
+                let t = 0;
+                const photo = image.fileDirectory ? image.fileDirectory.PhotometricInterpretation : undefined;
+                const isRGB = (samplesPerPixel >= 3) || (photo === 2);
+                let minH = Number.POSITIVE_INFINITY, maxH = Number.NEGATIVE_INFINITY;
+                let ypix = 0;
+                for (let j = 0; j < height; j += stepY, ypix++) {
+                    let xpix = 0;
+                    for (let i = 0; i < width; i += stepX, xpix++) {
+                        const x = minX + i * dX;
+                        const y = minY + j * dY;
+                        let lon, lat;
+                        if (geographic) { lon = x; lat = y; }
+                        else { const ll = toWgs84(x, y); lon = ll[0]; lat = ll[1]; }
+                        const idx = (j * width + i) * samplesPerPixel;
+                        const h = isRGB ? 0 : (Number.isFinite(rasters[idx]) ? rasters[idx] : 0);
+                        const c = Cesium.Cartesian3.fromDegrees(lon, lat, h);
+                        positions[p++] = c.x; positions[p++] = c.y; positions[p++] = c.z;
+                        const u = (i / (width - 1));
+                        const v = 1.0 - (j / (height - 1));
+                        st[t++] = u; st[t++] = v;
+                        const gi = ypix * nx + xpix;
+                        heights[gi] = h;
+                        if (!isRGB && Number.isFinite(h)) {
+                            if (h < minH) minH = h;
+                            if (h > maxH) maxH = h;
+                        }
+                    }
+                }
+
+                const indices = new Uint32Array((nx - 1) * (ny - 1) * 6);
+                let q = 0;
+                for (let y = 0; y < ny - 1; y++) {
+                    for (let x = 0; x < nx - 1; x++) {
+                        const i0 = y * nx + x;
+                        const i1 = i0 + 1;
+                        const i2 = i0 + nx;
+                        const i3 = i2 + 1;
+                        // two triangles (i0,i2,i1) and (i1,i2,i3)
+                        indices[q++] = i0; indices[q++] = i2; indices[q++] = i1;
+                        indices[q++] = i1; indices[q++] = i2; indices[q++] = i3;
+                    }
+                }
+
+                setLoaderProgress(60, 'Building geometry…');
+
+                const geometry = new Cesium.Geometry({
+                    attributes: {
+                        position: new Cesium.GeometryAttribute({
+                            componentDatatype: Cesium.ComponentDatatype.DOUBLE,
+                            componentsPerAttribute: 3,
+                            values: positions
+                        }),
+                        st: new Cesium.GeometryAttribute({
+                            componentDatatype: Cesium.ComponentDatatype.FLOAT,
+                            componentsPerAttribute: 2,
+                            values: st
+                        })
+                    },
+                    indices: indices,
+                    primitiveType: Cesium.PrimitiveType.TRIANGLES,
+                    boundingSphere: Cesium.BoundingSphere.fromVertices(positions)
+                });
+
+                const instance = new Cesium.GeometryInstance({
+                    geometry: geometry
+                });
+
+                let appearance;
+                if (isRGB) {
+                    // Build texture canvas (downsampled to grid size)
+                    const texW = nx, texH = ny;
+                    const canvas = document.createElement('canvas');
+                    canvas.width = texW; canvas.height = texH;
+                    const ctx = canvas.getContext('2d');
+                    const imgData = ctx.createImageData(texW, texH);
+                    let di = 0;
+                    for (let j = 0, ypix = 0; j < height; j += stepY, ypix++) {
+                        for (let i = 0, xpix = 0; i < width; i += stepX, xpix++) {
+                            const sidx = (j * width + i) * samplesPerPixel;
+                            let r = rasters[sidx] ?? 0;
+                            let g = rasters[sidx + 1] ?? 0;
+                            let b = rasters[sidx + 2] ?? 0;
+                            let a = (samplesPerPixel >= 4 ? rasters[sidx + 3] : 255);
+                            // Normalize if values exceed 255 (e.g., 10/12/16-bit)
+                            if (r > 255 || g > 255 || b > 255 || a > 255) {
+                                r = Math.max(0, Math.min(255, Math.round(r * 255 / 65535)));
+                                g = Math.max(0, Math.min(255, Math.round(g * 255 / 65535)));
+                                b = Math.max(0, Math.min(255, Math.round(b * 255 / 65535)));
+                                a = Math.max(0, Math.min(255, Math.round(a * 255 / 65535)));
+                            }
+                            const off = (ypix * texW + xpix) * 4;
+                            imgData.data[off] = r;
+                            imgData.data[off + 1] = g;
+                            imgData.data[off + 2] = b;
+                            imgData.data[off + 3] = a;
+                        }
+                    }
+                    ctx.putImageData(imgData, 0, 0);
+                    appearance = new Cesium.MaterialAppearance({
+                        material: new Cesium.Material({
+                            fabric: {
+                                type: 'Image',
+                                uniforms: { image: canvas }
+                            }
+                        }),
+                        materialSupport: Cesium.MaterialAppearance.MaterialSupport.TEXTURED,
+                        flat: true,
+                        translucent: false
+                    });
+                } else {
+                    // Build per-vertex colors using elevation ramp
+                    const range = (isFinite(minH) && isFinite(maxH) && maxH > minH) ? (maxH - minH) : 1;
+                    function lerp(a, b, t) { return a + (b - a) * t; }
+                    function rampColor(tn) {
+                        // blue -> cyan -> green -> yellow -> white
+                        if (tn < 0.25) return [0, lerp(0, 255, tn / 0.25), 255];
+                        if (tn < 0.5) return [0, 255, lerp(255, 0, (tn - 0.25) / 0.25)];
+                        if (tn < 0.75) return [lerp(0, 255, (tn - 0.5) / 0.25), 255, 0];
+                        return [255, lerp(255, 255, (tn - 0.75) / 0.25), lerp(0, 255, (tn - 0.75) / 0.25)];
+                    }
+
+                    const colors = new Uint8Array(nx * ny * 4);
+                    let ci = 0;
+                    for (let k = 0; k < heights.length; k++) {
+                        const h = heights[k];
+                        const tn = Math.max(0, Math.min(1, (h - minH) / range));
+                        const rgb = rampColor(tn);
+                        colors[ci++] = rgb[0];
+                        colors[ci++] = rgb[1];
+                        colors[ci++] = rgb[2];
+                        colors[ci++] = 255;
+                    }
+
+                    // attach color attribute
+                    geometry.attributes.color = new Cesium.GeometryAttribute({
+                        componentDatatype: Cesium.ComponentDatatype.UNSIGNED_BYTE,
+                        componentsPerAttribute: 4,
+                        normalize: true,
+                        values: colors
+                    });
+
+                    appearance = new Cesium.PerInstanceColorAppearance({
+                        flat: true,
+                        translucent: false
+                    });
+                }
+
+                const primitive = new Cesium.Primitive({
+                    geometryInstances: instance,
+                    appearance: appearance,
+                    asynchronous: false,
+                    compressVertices: false,
+                    show: true
+                });
+
+                setLoaderProgress(80, 'Adding to scene…');
+                const added = viewer.scene.primitives.add(primitive);
+                // fix initial visibility glitch by toggling show
+                try { added.show = false; viewer.scene.requestRender(); added.show = true; viewer.scene.requestRender(); } catch { }
+
+                // auto zoom handled in addLayer
+
+                const layer = {
+                    id: 'L' + (autoId++),
+                    name: file.name,
+                    type: 'dem',
+                    visible: true,
+                    ref: added,
+                    zoomTarget: geometry.boundingSphere,
+                    geometry: { attributes: { position: geometry.attributes.position, st: geometry.attributes.st }, indices: geometry.indices, boundingSphere: geometry.boundingSphere },
+                    meta: { heights, nx, ny, minH, maxH },
+                    dispose: () => { try { viewer.scene.primitives.remove(primitive); } catch { } }
+                };
+                addLayer(layer);
+                hideLoader();
+                logLine('Loaded GeoTIFF DEM: ' + file.name + ` [${width}x${height}] → grid ${nx}x${ny}`);
+                return layer;
+            } catch (e) {
+                console.error(e);
+                hideLoader();
+                alert('Failed to load GeoTIFF: ' + e.message);
+                return null;
+            }
+        }
+
+        // ------------------------------
+        // LAS guidance flow
+        // ------------------------------
+        const lasModal = document.getElementById('lasModal');
+        function openLasModal() { lasModal.style.display = 'flex'; }
+        function closeLasModal() { lasModal.style.display = 'none'; }
+
+        // downloadConvertBat removed per user request
+
+        // ------------------------------
+        // Controls wiring
+        // ------------------------------
+        function wireUI() {
+            document.getElementById('btnResetView').onclick = () => {
+                viewer.camera.flyHome(1.0);
+                viewer.scene.requestRender();
+            };
+            document.getElementById('btnRemove').onclick = () => removeSelectedLayer();
+
+            document.getElementById('btnAddTiles').onclick = () => {
+                document.getElementById('inputTilesFolder').click();
+            };
+            document.getElementById('btnAddGeoTIFF').onclick = () => {
+                document.getElementById('inputGeoTIFF').click();
+            };
+            document.getElementById('btnAddLAS').onclick = () => openLasModal();
+            document.getElementById('closeLasModal').onclick = () => closeLasModal();
+            document.getElementById('btnPickTilesInModal').onclick = () => {
+                closeLasModal();
+                document.getElementById('inputTilesFolder').click();
+            };
+            document.getElementById('btnApplyDemPalette').onclick = () => applyPaletteToSelectedDem();
+
+            // Point Cloud controls wiring
+            const pcPointSize = document.getElementById('pcPointSize');
+            const pcPointSizeVal = document.getElementById('pcPointSizeVal');
+            if (pcPointSize && pcPointSizeVal) {
+                pcPointSize.addEventListener('input', () => { pcPointSizeVal.textContent = pcPointSize.value; });
+            }
+            const applyPc = () => {
+                const layer = layers.find(l => l.id === selectedLayerId);
+                applyPointCloudControlsToLayer(layer);
+            };
+            const pcApplyBtn = document.getElementById('pcApply');
+            if (pcApplyBtn) pcApplyBtn.onclick = applyPc;
+            // palette control removed
+            const pcAtt = document.getElementById('pcAttenuation');
+            if (pcAtt) pcAtt.onchange = applyPc;
+
+            // Inputs
+            document.getElementById('inputTilesFolder').addEventListener('change', async (e) => {
+                const files = e.target.files;
+                if (!files || files.length === 0) return;
+                await load3DTilesFromFolder(files);
+                e.target.value = '';
+            });
+            document.getElementById('inputGeoTIFF').addEventListener('change', async (e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                await loadGeoTIFFDEM(file);
+                e.target.value = '';
+            });
+
+            // removed MSSE slider wiring
+        }
+
+        // ------------------------------
+        // Boot
+        // ------------------------------
+        initViewer();
+        wireUI();
+        logLine('Ready. Use the buttons to add layers.');
+    </script>
+</body>
+
+</html>
